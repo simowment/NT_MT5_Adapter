@@ -166,7 +166,7 @@ mod tests {
         assert_eq!(symbol.symbol_type, Mt5SymbolType::Forex);
         assert_eq!(symbol.base_currency, "EUR");
         assert_eq!(symbol.quote_currency, "USD");
-        assert_eq!(symbol.trading_pair(), "EUR_USDX");
+        assert_eq!(symbol.trading_pair(), "EUR_USD");
     }
 
     #[test]
