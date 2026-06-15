@@ -43,6 +43,8 @@ impl From<String> for DataClientError {
 #[cfg(feature = "python-bindings")]
 use pyo3::prelude::*;
 #[cfg(feature = "python-bindings")]
+use pyo3::IntoPyObjectExt;
+#[cfg(feature = "python-bindings")]
 use nautilus_core::nanos::UnixNanos;
 #[cfg(feature = "python-bindings")]
 use nautilus_model::{
@@ -179,17 +181,19 @@ impl Mt5DataClient {
         let client = self.clone();
         
         // Extract symbol and precisions
-        let symbol = bar_type.instrument_id().symbol().as_str().to_string();
+        let symbol = bar_type.instrument_id().symbol.as_str().to_string();
         let price_precision: u8 = instrument.getattr("price_precision")?.extract()?;
         let size_precision: u8 = instrument.getattr("size_precision")?.extract()?;
         let bar_type_clone = bar_type.clone();
 
         // Calculate timeframe in seconds for bar close calculation
-        let tf_seconds = match bar_type.spec().aggregation() {
-            BarAggregation::Second => bar_type.spec().step(),
-            BarAggregation::Minute => bar_type.spec().step() * 60,
-            BarAggregation::Hour => bar_type.spec().step() * 3600,
-            BarAggregation::Day => bar_type.spec().step() * 86400,
+        let spec = bar_type.spec();
+        let step = spec.step.get() as u64;
+        let tf_seconds = match spec.aggregation {
+            BarAggregation::Second => step,
+            BarAggregation::Minute => step * 60,
+            BarAggregation::Hour => step * 3600,
+            BarAggregation::Day => step * 86400,
             _ => 60, // Default to 1 minute
         };
 
@@ -271,9 +275,11 @@ impl Mt5DataClient {
     }
 }
 
+#[cfg(feature = "python-bindings")]
 // Helper struct to handle conversion to Python List[Dict]
 struct Mt5BarList(Vec<(i64, f64, f64, f64, f64, u64, i32, u64)>);
 
+#[cfg(feature = "python-bindings")]
 impl<'py> IntoPyObject<'py> for Mt5BarList {
     type Target = pyo3::types::PyList;
     type Output = pyo3::Bound<'py, Self::Target>;
@@ -334,11 +340,11 @@ fn parse_bar_row(
 
     Some(Bar::new(
         bar_type.clone(),
-        Price::from_f64(open, price_prec).ok()?,
-        Price::from_f64(high, price_prec).ok()?,
-        Price::from_f64(low, price_prec).ok()?,
-        Price::from_f64(close, price_prec).ok()?,
-        Quantity::from_f64(tick_vol, size_prec).ok()?,
+        Price::new_checked(open, price_prec).ok()?,
+        Price::new_checked(high, price_prec).ok()?,
+        Price::new_checked(low, price_prec).ok()?,
+        Price::new_checked(close, price_prec).ok()?,
+        Quantity::new_checked(tick_vol, size_prec).ok()?,
         ts_init_ns,
         ts_init_ns,
     ))

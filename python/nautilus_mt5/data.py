@@ -25,6 +25,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from nautilus_mt5.common import MT5_VENUE
+from nautilus_mt5.constants import Mt5CopyTicks, Mt5Timeframe
 from nautilus_trader.core.correctness import PyCondition
 from nautilus_trader.data.messages import RequestBars
 from nautilus_trader.data.messages import RequestData
@@ -58,6 +59,52 @@ if TYPE_CHECKING:
     from nautilus_trader.cache.cache import Cache
     from nautilus_trader.common.component import LiveClock
     from nautilus_trader.common.component import MessageBus
+
+
+MIN_POLL_INTERVAL_SECONDS = 0.1
+MAX_POLL_INTERVAL_SECONDS = 5.0
+IDLE_POLL_INTERVAL_SECONDS = 1.0
+LIVE_TICK_LOOKBACK_SECONDS = 1
+LIVE_TICK_LIMIT = 1000
+LIVE_BAR_LIMIT = 2
+DEFAULT_REQUEST_LIMIT = 1000
+EVENT_LOOP_YIELD_SECONDS = 0
+MILLISECONDS_PER_SECOND = 1_000
+NANOSECONDS_PER_MILLISECOND = 1_000_000
+NANOSECONDS_PER_SECOND = 1_000_000_000
+HISTORICAL_BAR_CHUNK_DAYS = 30
+HISTORICAL_TICK_CHUNK_HOURS = 6
+MT5_TIMEFRAME_BY_SPEC = {
+    (1, "MINUTE"): (Mt5Timeframe.M1, 60),
+    (2, "MINUTE"): (Mt5Timeframe.M2, 120),
+    (3, "MINUTE"): (Mt5Timeframe.M3, 180),
+    (4, "MINUTE"): (Mt5Timeframe.M4, 240),
+    (5, "MINUTE"): (Mt5Timeframe.M5, 300),
+    (6, "MINUTE"): (Mt5Timeframe.M6, 360),
+    (10, "MINUTE"): (Mt5Timeframe.M10, 600),
+    (12, "MINUTE"): (Mt5Timeframe.M12, 720),
+    (15, "MINUTE"): (Mt5Timeframe.M15, 900),
+    (20, "MINUTE"): (Mt5Timeframe.M20, 1200),
+    (30, "MINUTE"): (Mt5Timeframe.M30, 1800),
+    (1, "HOUR"): (Mt5Timeframe.H1, 3600),
+    (2, "HOUR"): (Mt5Timeframe.H2, 7200),
+    (3, "HOUR"): (Mt5Timeframe.H3, 10800),
+    (4, "HOUR"): (Mt5Timeframe.H4, 14400),
+    (6, "HOUR"): (Mt5Timeframe.H6, 21600),
+    (8, "HOUR"): (Mt5Timeframe.H8, 28800),
+    (12, "HOUR"): (Mt5Timeframe.H12, 43200),
+    (1, "DAY"): (Mt5Timeframe.D1, 86400),
+    (1, "WEEK"): (Mt5Timeframe.W1, 604800),
+}
+
+
+def _bar_type_timeframe(bar_type):
+    step = int(bar_type.spec.step)
+    aggregation = str(bar_type.spec.aggregation)
+    try:
+        return MT5_TIMEFRAME_BY_SPEC[(step, aggregation)]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported MT5 bar specification: {bar_type.spec}") from exc
 
 
 class Mt5DataClient(LiveMarketDataClient):
@@ -101,7 +148,9 @@ class Mt5DataClient(LiveMarketDataClient):
         # Track subscriptions for polling
         self._subscribed_quote_ticks: set[str] = set()
         self._subscribed_trade_ticks: set[str] = set()
-        self._subscribed_bars: set[str] = set()
+        self._subscribed_bars: dict[str, object] = {}
+        self._last_tick_times: dict[str, int] = {}
+        self._last_bar_times: dict[str, int] = {}
 
         # Polling task handle
         self._poll_task: asyncio.Task | None = None
@@ -225,6 +274,7 @@ class Mt5DataClient(LiveMarketDataClient):
         self._log.info(f"Unsubscribing from quote ticks for {instrument_id}")
         symbol = instrument_id.symbol.value
         self._subscribed_quote_ticks.discard(symbol)
+        self._stop_polling_if_idle()
 
     async def _subscribe_trade_ticks(self, command: SubscribeTradeTicks) -> None:
         """Subscribe to trade ticks via polling."""
@@ -240,19 +290,21 @@ class Mt5DataClient(LiveMarketDataClient):
         self._log.info(f"Unsubscribing from trade ticks for {instrument_id}")
         symbol = instrument_id.symbol.value
         self._subscribed_trade_ticks.discard(symbol)
+        self._stop_polling_if_idle()
 
     async def _subscribe_bars(self, command: SubscribeBars) -> None:
         """Subscribe to bars via polling."""
         bar_type = command.bar_type
         self._log.info(f"Subscribing to bars for {bar_type}")
-        self._subscribed_bars.add(str(bar_type))
+        self._subscribed_bars[str(bar_type)] = bar_type
         self._start_polling_if_needed()
 
     async def _unsubscribe_bars(self, command: UnsubscribeBars) -> None:
         """Unsubscribe from bars."""
         bar_type = command.bar_type
         self._log.info(f"Unsubscribing from bars for {bar_type}")
-        self._subscribed_bars.discard(str(bar_type))
+        self._subscribed_bars.pop(str(bar_type), None)
+        self._stop_polling_if_idle()
 
     async def _subscribe_instrument_status(
         self, command: SubscribeInstrumentStatus
@@ -352,7 +404,7 @@ class Mt5DataClient(LiveMarketDataClient):
         else:
             # Count request (from start)
             from_ts = int(request.start.timestamp()) if request.start else 0
-            limit = request.limit or 1000
+            limit = request.limit if request.limit is not None else DEFAULT_REQUEST_LIMIT
 
             # Request tick data from MT5: [symbol, from_time, count, flags]
             params = [symbol, from_ts, limit, 1]  # flags=1 for INFO ticks
@@ -401,7 +453,7 @@ class Mt5DataClient(LiveMarketDataClient):
         else:
             # Count request
             from_ts = int(request.start.timestamp()) if request.start else 0
-            limit = request.limit or 1000
+            limit = request.limit if request.limit is not None else DEFAULT_REQUEST_LIMIT
 
             # Request tick data from MT5: [symbol, from_time, count, flags]
             params = [symbol, from_ts, limit, 2]  # flags=2 for TRADE ticks
@@ -438,47 +490,14 @@ class Mt5DataClient(LiveMarketDataClient):
             self._log.error(f"Instrument {instrument_id} not found in cache")
             return
 
-        # Map bar_type spec to MT5 timeframe value
-        from nautilus_mt5.constants import Mt5Timeframe
-
-        # Get timeframe from bar_type (e.g., "1-MINUTE" -> M1)
-        step = bar_type.spec.step
-        aggregation = str(bar_type.spec.aggregation)
-
-        tf_map = {
-            ("1", "MINUTE"): Mt5Timeframe.M1,
-            ("5", "MINUTE"): Mt5Timeframe.M5,
-            ("15", "MINUTE"): Mt5Timeframe.M15,
-            ("30", "MINUTE"): Mt5Timeframe.M30,
-            ("1", "HOUR"): Mt5Timeframe.H1,
-            ("4", "HOUR"): Mt5Timeframe.H4,
-            ("1", "DAY"): Mt5Timeframe.D1,
-        }
-        tf_value = tf_map.get((str(step), aggregation), Mt5Timeframe.M1)
-
-        # Calculate bar period in seconds for close time calculation
-        tf_seconds = {
-            Mt5Timeframe.M1: 60,
-            Mt5Timeframe.M5: 300,
-            Mt5Timeframe.M15: 900,
-            Mt5Timeframe.M30: 1800,
-            Mt5Timeframe.H1: 3600,
-            Mt5Timeframe.H4: 14400,
-            Mt5Timeframe.D1: 86400,
-        }.get(tf_value, 60)
+        tf_value, tf_seconds = _bar_type_timeframe(bar_type)
 
         # Decide strategy: Range (paginated) or Count
         if request.start and request.end:
-            # Range request with pagination
-            # Chunk size: 30 days for M1, larger for others? 30 days is safe default
-            chunk_size = timedelta(days=30)
-
-            # Ensure start is timezone-aware if end is
+            chunk_size = timedelta(days=HISTORICAL_BAR_CHUNK_DAYS)
             start_cursor = request.start
             end_limit = request.end
-
             total_bars = 0
-
             self._log.info(
                 f"Starting paginated bars request: {start_cursor} to {end_limit}"
             )
@@ -489,10 +508,7 @@ class Mt5DataClient(LiveMarketDataClient):
                 req_start_ts = int(start_cursor.timestamp())
                 req_end_ts = int(chunk_end.timestamp())
 
-                # copy_rates_range: [symbol, timeframe, start_time, end_time]
                 params = [symbol, tf_value, req_start_ts, req_end_ts]
-
-                # self._log.debug(f"Fetching chunk: {start_cursor} -> {chunk_end}")
 
                 try:
                     response_json = await self._client.copy_rates_range(
@@ -517,26 +533,21 @@ class Mt5DataClient(LiveMarketDataClient):
                             request.end,
                             request.params,
                         )
-                    else:
-                        # Empty response, might be a gap, just continue
-                        pass
                 except Exception as e:
                     self._log.error(
                         f"Error fetching bars chunk {start_cursor}-{chunk_end}: {e}"
                     )
+                    raise
 
-                # Advance cursor
                 start_cursor = chunk_end
-
-                # Yield to event loop to avoid blocking too long
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(EVENT_LOOP_YIELD_SECONDS)
 
             self._log.info(f"Finished paginated bars request. Total bars: {total_bars}")
 
         else:
             # Count request
             from_ts = int(request.start.timestamp()) if request.start else 0
-            limit = request.limit or 1000
+            limit = request.limit if request.limit is not None else DEFAULT_REQUEST_LIMIT
 
             params = [symbol, tf_value, from_ts, limit]
             response_json = await self._client.copy_rates_from(json.dumps(params))
@@ -612,7 +623,7 @@ class Mt5DataClient(LiveMarketDataClient):
     ):
         """Fetch ticks (QUOTE or TRADE) in chunks and publish."""
         symbol = instrument_id.symbol.value
-        chunk_size = timedelta(hours=6)  # 6 hours for ticks
+        chunk_size = timedelta(hours=HISTORICAL_TICK_CHUNK_HOURS)
         start_cursor = start
 
         while start_cursor < end:
@@ -621,8 +632,7 @@ class Mt5DataClient(LiveMarketDataClient):
             req_start_ts = int(start_cursor.timestamp())
             req_end_ts = int(chunk_end.timestamp())
 
-            # copy_ticks_range: [symbol, start, end, flags]
-            flags = 1 if tick_type == "QUOTE" else 2
+            flags = Mt5CopyTicks.INFO if tick_type == "QUOTE" else Mt5CopyTicks.TRADE
             api_params = [symbol, req_start_ts, req_end_ts, flags]
 
             try:
@@ -650,9 +660,10 @@ class Mt5DataClient(LiveMarketDataClient):
                 self._log.error(
                     f"Error fetching {tick_type} ticks chunk {start_cursor}-{chunk_end}: {e}"
                 )
+                raise
 
             start_cursor = chunk_end
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(EVENT_LOOP_YIELD_SECONDS)
 
     def _process_quote_ticks(
         self, instrument_id, ticks, request_id, start, end, params
@@ -770,9 +781,7 @@ class Mt5DataClient(LiveMarketDataClient):
 
         Uses longer intervals and only processes changed data.
         """
-        base_interval = self._config.poll_interval_ms / 1000.0
-        min_interval = 0.1  # 100ms minimum
-        max_interval = 5.0  # 5s maximum when idle
+        base_interval = self._config.poll_interval_ms / MILLISECONDS_PER_SECOND
         current_interval = base_interval
 
         self._log.info(f"Long-polling loop started (base interval: {base_interval}s)")
@@ -786,7 +795,7 @@ class Mt5DataClient(LiveMarketDataClient):
                     or self._subscribed_bars
                 ):
                     self._log.debug("No subscriptions, waiting...")
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(IDLE_POLL_INTERVAL_SECONDS)
                     continue
 
                 # Poll all subscribed data types
@@ -800,11 +809,15 @@ class Mt5DataClient(LiveMarketDataClient):
                     trades_received = await self._poll_trades()
                     data_received = data_received or trades_received
 
+                if self._subscribed_bars:
+                    bars_received = await self._poll_bars()
+                    data_received = data_received or bars_received
+
                 # Adaptive interval: speed up when data flows, slow down when quiet
                 if data_received:
-                    current_interval = max(min_interval, current_interval * 0.8)
+                    current_interval = max(MIN_POLL_INTERVAL_SECONDS, current_interval * 0.8)
                 else:
-                    current_interval = min(max_interval, current_interval * 1.2)
+                    current_interval = min(MAX_POLL_INTERVAL_SECONDS, current_interval * 1.2)
 
                 await asyncio.sleep(current_interval)
 
@@ -813,7 +826,7 @@ class Mt5DataClient(LiveMarketDataClient):
                 break
             except Exception as e:
                 self._log.error(f"Error in polling loop: {e}")
-                await asyncio.sleep(base_interval)
+                raise
 
     async def _poll_quotes(self) -> bool:
         """
@@ -865,7 +878,7 @@ class Mt5DataClient(LiveMarketDataClient):
                 self._last_tick_times[last_key] = time_msc
 
                 # Convert to QuoteTick
-                ts_ns = int(time_msc) * 1_000_000  # msc to ns
+                ts_ns = int(time_msc) * NANOSECONDS_PER_MILLISECOND
 
                 quote_tick = QuoteTick(
                     instrument_id=instrument_id,
@@ -881,7 +894,8 @@ class Mt5DataClient(LiveMarketDataClient):
                 data_received = True
 
             except Exception as e:
-                self._log.warning(f"Failed to poll quote for {symbol}: {e}")
+                self._log.error(f"Failed to poll quote for {symbol}: {e}")
+                raise
 
         return data_received
 
@@ -891,7 +905,84 @@ class Mt5DataClient(LiveMarketDataClient):
 
         Returns True if any new data was received.
         """
-        # Trade ticks require copy_ticks_from which is heavier.
-        # For live trading, quote ticks (bid/ask) are usually sufficient.
-        # This is a placeholder - full implementation would track last tick time per symbol.
-        return False
+        data_received = False
+        for symbol in list(self._subscribed_trade_ticks):
+            last_key = f"{symbol}_trade"
+            last_time_msc = self._last_tick_times.get(last_key)
+            if last_time_msc is None:
+                from_ts = int(self._clock.timestamp_ns() / NANOSECONDS_PER_SECOND)
+                from_ts -= LIVE_TICK_LOOKBACK_SECONDS
+            else:
+                from_ts = int(last_time_msc / MILLISECONDS_PER_SECOND)
+
+            params = [symbol, from_ts, LIVE_TICK_LIMIT, Mt5CopyTicks.TRADE]
+            try:
+                response_json = await self._client.copy_ticks_from(json.dumps(params))
+                response = json.loads(response_json) if response_json else {}
+                ticks = response.get("result", []) if isinstance(response, dict) else response
+                new_ticks = []
+                for row in ticks:
+                    if not isinstance(row, list) or len(row) < 6:
+                        continue
+                    time_msc = int(row[5])
+                    if last_time_msc is not None and time_msc <= last_time_msc:
+                        continue
+                    new_ticks.append(row)
+                    self._last_tick_times[last_key] = time_msc
+
+                if new_ticks:
+                    from nautilus_trader.model.identifiers import InstrumentId, Symbol
+
+                    self._process_trade_ticks(
+                        InstrumentId(Symbol(symbol), MT5_VENUE),
+                        new_ticks,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    data_received = True
+            except Exception as e:
+                self._log.error(f"Failed to poll trades for {symbol}: {e}")
+                raise
+
+        return data_received
+
+    async def _poll_bars(self) -> bool:
+        """Poll completed bars for subscribed bar types."""
+        data_received = False
+        for key, bar_type in list(self._subscribed_bars.items()):
+            instrument = self._cache.instrument(bar_type.instrument_id)
+            if not instrument:
+                continue
+
+            tf_value, tf_seconds = _bar_type_timeframe(bar_type)
+            symbol = bar_type.instrument_id.symbol.value
+            now_ts = int(self._clock.timestamp_ns() / NANOSECONDS_PER_SECOND)
+            params = [symbol, tf_value, now_ts, LIVE_BAR_LIMIT]
+            try:
+                response_json = await self._client.copy_rates_from(json.dumps(params))
+                response = json.loads(response_json) if response_json else {}
+                rates = response.get("result", []) if isinstance(response, dict) else response
+                completed = [
+                    row for row in rates
+                    if isinstance(row, list)
+                    and len(row) >= 6
+                    and int(row[0]) + tf_seconds <= now_ts
+                ]
+                if not completed:
+                    continue
+
+                row = completed[-1]
+                ts_open = int(row[0])
+                if ts_open <= self._last_bar_times.get(key, 0):
+                    continue
+
+                self._last_bar_times[key] = ts_open
+                self._process_bars(bar_type, [row], instrument, tf_seconds, None, None, None, None)
+                data_received = True
+            except Exception as e:
+                self._log.error(f"Failed to poll bars for {bar_type}: {e}")
+                raise
+
+        return data_received
